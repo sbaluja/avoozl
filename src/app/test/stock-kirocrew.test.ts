@@ -18,7 +18,11 @@ import {
   slotStatus,
 } from "../executors/kirocrew/session-observer.ts";
 import { slotServed } from "../executors/kirocrew.ts";
-import { GONE_GRACE_MS, servedModel } from "../delivery/delivery.ts";
+import {
+  GONE_GRACE_MS,
+  busyTaskIds,
+  servedModel,
+} from "../delivery/delivery.ts";
 import type { SessionBinding } from "../sessions/session-bindings.ts";
 import { Store } from "../store/store.ts";
 import { tickHealth } from "../tick/tick.ts";
@@ -388,27 +392,59 @@ test("the backend keeps the served model a slot read names", async (t) => {
   assert.equal(b.served, undefined, "a read without a model reports none");
 });
 
-test("a backend that started before any workspace reads sessions once one is added", async (t) => {
-  // Nearby inputs: a receipt from a roster tick, which the backend leaves alone.
+test("the backend reads sessions for every enabled workspace", async (t) => {
+  // Nearby inputs: a backend started before any workspace, the non-default
+  // workspace, and a receipt from a roster tick, which the backend leaves alone.
   const root = temporaryDirectory("avoozl-stock-backend-"),
-    workspace = path.join(root, "workspace"),
     secret = SECRET;
-  const target = workspaceConfig({ workspace, env: {} });
-  fs.mkdirSync(path.dirname(target.dbPath), { recursive: true });
-  const store = new Store(target.dbPath);
-  t.after(() => store.close());
-  store.initialize({ ...snapshot(), tasks: [leaf("a")], edges: [] });
-  await bind(
-    new Operations(store, { workspaceRoot: workspace }),
-    "a",
-    "avoozl_a",
+  const makeWorkspace = async (name: string, task: string) => {
+    const workspace = path.join(root, name),
+      target = workspaceConfig({ workspace, env: {} });
+    fs.mkdirSync(path.dirname(target.dbPath), { recursive: true });
+    const store = new Store(target.dbPath);
+    t.after(() => store.close());
+    store.initialize({
+      ...snapshot(),
+      tasks: [leaf(task)],
+      edges: [],
+    });
+    await bind(
+      new Operations(store, { workspaceRoot: workspace }),
+      task,
+      `avoozl_${task}`,
+    );
+    return { workspace, target, store };
+  };
+  const first = await makeWorkspace("first", "a"),
+    second = await makeWorkspace("second", "b");
+  const endedAt = new Date().toISOString();
+  second.store.put("session_bindings", {
+    ...binding(second.store, "avoozl_b"),
+    report: { kind: "blocked", text: "review requested changes", at: endedAt },
+  });
+  second.store.put("task_deliveries", {
+    id: "b",
+    taskId: "b",
+    state: "failed",
+    attempts: [
+      {
+        attempt: 1,
+        outcome: "failed",
+        cause: "review requested changes",
+        at: endedAt,
+      },
+    ],
+  });
+  assert.ok(
+    busyTaskIds(second.store).has("b"),
+    "the retry waits until its lane is observed idle",
   );
   const reads: string[] = [];
   const server = startAppBackend({
     config: workspaceConfig({ workspace: path.join(root, "none"), env: {} }),
     secret,
     notifier: null,
-    slotReader: async (slot: string) => (reads.push(slot), "working"),
+    slotReader: async (slot: string) => (reads.push(slot), "idle"),
     registryOptions: {
       configPath: path.join(root, "machine", "config.json"),
       catalogPath: path.join(root, "machine", "catalog.sqlite"),
@@ -418,35 +454,49 @@ test("a backend that started before any workspace reads sessions once one is add
   await new Promise((resolve) => server.once("listening", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
-  const body = JSON.stringify({
-    operation: "workspaces.add",
-    input: { id: "w", root: workspace },
-  });
-  const added = await fetch(`http://127.0.0.1:${address.port}/api/command`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-KiroCrew-Principal": sign(body),
-    },
-    body,
-  });
-  assert.equal(added.status, 200);
-  const health = path.join(path.dirname(target.dbPath), "tick-health.json"),
-    settle = async () => {
-      for (let i = 0; i < 50 && !reads.length; i++)
+  const add = async (id: string, workspace: string) => {
+    const body = JSON.stringify({
+        operation: "workspaces.add",
+        input: { id, root: workspace },
+      }),
+      added = await fetch(`http://127.0.0.1:${address.port}/api/command`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-KiroCrew-Principal": sign(body),
+        },
+        body,
+      });
+    assert.equal(added.status, 200);
+  };
+  await add("first", first.workspace);
+  await add("second", second.workspace);
+  const health = (target: { dbPath: string }) =>
+      path.join(path.dirname(target.dbPath), "tick-health.json"),
+    settle = async (slot: string) => {
+      for (let i = 0; i < 50 && !reads.includes(slot); i++)
         await new Promise((resolve) => setTimeout(resolve, 40));
     };
   fs.writeFileSync(
-    health,
+    health(first.target),
     JSON.stringify({ outcome: "ok", observer: "roster" }),
   );
-  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 100));
   assert.deepEqual(reads, [], "a roster tick needs no backend read");
-  fs.writeFileSync(health, JSON.stringify({ outcome: "ok", observer: "app" }));
-  await settle();
+  fs.writeFileSync(
+    health(second.target),
+    JSON.stringify({ outcome: "ok", observer: "app" }),
+  );
+  await settle("avoozl_b");
   // Windows can report one write as two watch events; each reads the slot.
-  assert.deepEqual([...new Set(reads)], ["avoozl_a"]);
-  for (let i = 0; i < 50 && !binding(store, "avoozl_a").status; i++)
+  assert.deepEqual([...new Set(reads)], ["avoozl_b"]);
+  for (let i = 0; i < 50 && !binding(second.store, "avoozl_b").status; i++)
     await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(binding(store, "avoozl_a").status, "working");
+  assert.equal(binding(second.store, "avoozl_b").status, "idle");
+  assert.equal(
+    busyTaskIds(second.store).has("b"),
+    false,
+    "the observed idle lane releases the retry",
+  );
+  assert.equal(binding(first.store, "avoozl_a").status, undefined);
 });
